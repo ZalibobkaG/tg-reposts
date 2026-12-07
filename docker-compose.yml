@@ -1,0 +1,8 @@
+services:
+  tg-repost:
+    build: .
+    restart: unless-stopped
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./secrets.yaml:/app/secrets.yaml:ro
+      - ./data:/app/data   # файлы сессий Telegram

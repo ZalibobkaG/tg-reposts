@@ -1,0 +1,9 @@
+secrets.yaml
+config.yaml
+data/
+claude.md
+CLAUDE.md
+.claude/
+.git/
+__pycache__/
+.DS_Store

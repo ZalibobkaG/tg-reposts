@@ -1,0 +1,25 @@
+# Личные настройки и ключи: в репозитории лежат только *.example.yaml
+config.yaml
+secrets.yaml
+
+# Сессии Telegram (дают полный доступ к аккаунту) и состояние RSS
+data/
+*.session
+*.session-journal
+
+# Локальные заметки
+claude.md
+CLAUDE.md
+.claude/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+
+# Системные
+.DS_Store
+.idea/
+.vscode/
