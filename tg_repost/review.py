@@ -1,74 +1,159 @@
 """Проверка постов в чате с ботом (личка админа или группа) и публикация в канал.
 
-Под каждым постом кнопки: опубликовать, отклонить, изменить текст, заменить фото, убрать фото.
-Состояние поста хранится прямо в кнопках: id первого фото в чате проверки, число фото и есть ли текст.
-Поэтому кнопки продолжают работать и после перезапуска бота.
+Каждый пост приходит карточкой — максимально похоже на то, как он будет выглядеть в канале:
+- одно фото и текст, который влезает в подпись, — одно сообщение: фото, подпись и кнопки;
+- альбом или длинный текст — фото отдельно, текст с кнопками отдельно (к альбому кнопки не прикрепить).
+
+Состояние поста хранится прямо в кнопках: «id первого фото:число фото:есть ли текст».
+«0:1» значит, что фото — это само сообщение с кнопками. Поэтому кнопки работают и после перезапуска бота.
 """
 import html
+import re
 
-from telethon import Button, events
+from telethon import Button, events, types
+from telethon.extensions import html as tg_html
 
 from .clients import bot
 from .settings import REVIEW_CHAT, TARGET_CHANNEL, log
 
-# Строка с источником в сообщении на проверку. При публикации всё, начиная с неё, отрезается.
+# Строка с источником в карточке. При публикации всё, начиная с неё, отрезается.
 SOURCE_MARKER = "\n\n➖➖➖\n📡 Источник:"
+NO_TEXT = "(без текста)"
+CAPTION_LIMIT = 1024  # лимит подписи к фото в Telegram
+TEXT_LIMIT = 4096  # лимит текстового сообщения
+
+EXPANDABLE_QUOTE = re.compile(r"<blockquote expandable>(.*?)</blockquote>", re.DOTALL)
 
 # Чего бот ждёт от человека после нажатия «Изменить текст» или «Заменить фото».
 # Ключ — id пользователя, чтобы в группе не путать ответы разных людей.
-# Значение: (действие "text" или "photo", id сообщения с кнопками, id первого фото, число фото, есть ли текст)
+# Значение: (действие "text" или "photo", id карточки, id первого фото, число фото, есть ли текст, id просьбы бота)
 pending = {}
 
 
-def review_buttons(first_photo_id, photo_count, has_text):
+# ---------- Карточка поста ----------
+
+def visible_length(html_text):
+    """Длина текста так, как её считает Telegram: без HTML-тегов, в UTF-16."""
+    plain, _ = tg_html.parse(html_text)
+    return len(plain.encode("utf-16-le")) // 2
+
+
+def has_expandable_quote(post_text):
+    return bool(post_text and EXPANDABLE_QUOTE.search(post_text))
+
+
+def card_text(post_text, source_html):
+    return f"{post_text or NO_TEXT}{SOURCE_MARKER}{source_html}"
+
+
+def split_card_text(text, has_text):
+    """Текст карточки → (текст поста, HTML источника)."""
+    post, marker, source = text.rpartition(SOURCE_MARKER)
+    if not marker:  # карточка без строки источника
+        post, source = text, ""
+    return (post.strip() if has_text else ""), source
+
+
+def photo_ids(control_id, first_photo_id, photo_count):
+    if first_photo_id == 0 and photo_count == 1:
+        return [control_id]  # фото — это сама карточка
+    return list(range(first_photo_id, first_photo_id + photo_count))
+
+
+def disabled_button(text):
+    """Серая кнопка, которую нельзя нажать (Bot API 10.3)."""
+    return [[types.KeyboardInlineButton(text, types.InlineButtonTypeDisabled())]]
+
+
+def review_buttons(first_photo_id, photo_count, has_text, post_text):
     payload = f"{first_photo_id}:{photo_count}:{int(has_text)}"
+    text_row = [Button.inline("✏️ Изменить текст", f"edit:{payload}")]
+    if has_expandable_quote(post_text):
+        text_row.append(Button.inline("📖 Развернуть цитату", f"unquote:{payload}"))
     photo_row = [Button.inline("🖼 Заменить фото" if photo_count else "🖼 Добавить фото", f"photo:{payload}")]
     if photo_count:
         photo_row.append(Button.inline("🗑 Убрать фото", f"nophoto:{payload}"))
     return [
-        [Button.inline("✅ Опубликовать", f"ok:{payload}"), Button.inline("❌ Отклонить", f"no:{payload}")],
-        [Button.inline("✏️ Изменить текст", f"edit:{payload}")],
+        [
+            Button.inline("✅ Опубликовать", f"ok:{payload}", style="success"),
+            Button.inline("❌ Отклонить", f"no:{payload}", style="danger"),
+        ],
+        text_row,
         photo_row,
     ]
 
 
-def photo_ids(first_photo_id, photo_count):
-    return list(range(first_photo_id, first_photo_id + photo_count))
+async def send_card(post_text, photos, source_html):
+    """Присылает карточку поста. photos — пути к файлам или media уже отправленных сообщений."""
+    text = card_text(post_text, source_html)
+    has_text = bool(post_text)
+
+    if len(photos) == 1 and visible_length(text) <= CAPTION_LIMIT:
+        buttons = review_buttons(0, 1, has_text, post_text)
+        await bot.send_file(REVIEW_CHAT, photos[0], caption=text, buttons=buttons)
+        return
+
+    first_photo_id, photo_count = 0, 0
+    if photos:
+        sent = await bot.send_file(REVIEW_CHAT, photos if len(photos) > 1 else photos[0])
+        sent = sent if isinstance(sent, list) else [sent]
+        first_photo_id, photo_count = sent[0].id, len(sent)
+    buttons = review_buttons(first_photo_id, photo_count, has_text, post_text)
+    await bot.send_message(REVIEW_CHAT, text, buttons=buttons, link_preview=False)
+
+
+async def get_photos(control_id, first_photo_id, photo_count):
+    if not photo_count:
+        return []
+    messages = await bot.get_messages(REVIEW_CHAT, ids=photo_ids(control_id, first_photo_id, photo_count))
+    return [m.media for m in messages if m and m.photo]
+
+
+async def delete_quietly(ids):
+    ids = [i for i in ids if i]
+    if not ids:
+        return
+    try:
+        await bot.delete_messages(REVIEW_CHAT, ids)
+    except Exception:
+        log.warning("Не удалось удалить сообщения %s из чата проверки", ids)
+
+
+async def resend_card(control_id, first_photo_id, photo_count, has_text, *, post_text=None, photos=None):
+    """Пересобирает карточку с новым текстом и/или фото: присылает новую, удаляет старую."""
+    control = (await bot.get_messages(REVIEW_CHAT, ids=[control_id]))[0]
+    old_post, source_html = split_card_text(control.text, has_text)
+    if post_text is None:
+        post_text = old_post
+    if photos is None:
+        photos = await get_photos(control_id, first_photo_id, photo_count)
+    await send_card(post_text, photos, source_html)
+    await delete_quietly(set(photo_ids(control_id, first_photo_id, photo_count)) | {control_id})
 
 
 async def send_for_review(post_text, photo_paths, source_name, source_url):
-    # Фото бот отправляет в чат проверки. При публикации бот переиспользует эти фото.
-    first_photo_id, photo_count = 0, 0
-    if photo_paths:
-        sent = await bot.send_file(REVIEW_CHAT, photo_paths if len(photo_paths) > 1 else photo_paths[0])
-        sent = sent if isinstance(sent, list) else [sent]
-        first_photo_id, photo_count = sent[0].id, len(sent)
-
-    source = html.escape(source_name)
+    source_html = " " + html.escape(source_name)
     if source_url:
-        source = f'<a href="{html.escape(source_url)}">{source}</a>'
-    review_text = f"{post_text or '(без текста)'}{SOURCE_MARKER} {source}"
-
-    buttons = review_buttons(first_photo_id, photo_count, bool(post_text))
-    await bot.send_message(REVIEW_CHAT, review_text, buttons=buttons, link_preview=False)
-    log.info("На проверку: %s, фото: %d", source_name, photo_count)
+        source_html = f' <a href="{html.escape(source_url)}">{html.escape(source_name)}</a>'
+    await send_card(post_text, photo_paths, source_html)
+    log.info("На проверку: %s, фото: %d", source_name, len(photo_paths))
 
 
-async def publish(first_photo_id, photo_count, text):
-    if photo_count == 0:
+# ---------- Публикация ----------
+
+async def publish(photos, text):
+    if not photos:
         await bot.send_message(TARGET_CHANNEL, text)
         return
-    photo_messages = await bot.get_messages(REVIEW_CHAT, ids=photo_ids(first_photo_id, photo_count))
-    photos = [m.media for m in photo_messages if m and m.photo]
-    if not photos:
-        raise RuntimeError("фото поста удалены из чата проверки")
+    if visible_length(text) > CAPTION_LIMIT:
+        raise ValueError(f"caption too long: {visible_length(text)} > {CAPTION_LIMIT}")
     await bot.send_file(TARGET_CHANNEL, photos if len(photos) > 1 else photos[0], caption=text)
 
 
-async def publish_or_report(first_photo_id, photo_count, text):
+async def publish_or_report(photos, text):
     """Публикует пост. Возвращает False и пишет в чат проверки, если Telegram отказал."""
     try:
-        await publish(first_photo_id, photo_count, text)
+        await publish(photos, text)
         return True
     except Exception as error:
         log.exception("Не удалось опубликовать пост")
@@ -78,88 +163,87 @@ async def publish_or_report(first_photo_id, photo_count, text):
         return False
 
 
-async def delete_photos(first_photo_id, photo_count):
-    if not photo_count:
-        return
-    try:
-        await bot.delete_messages(REVIEW_CHAT, photo_ids(first_photo_id, photo_count))
-    except Exception:
-        log.warning("Не удалось удалить старые фото из чата проверки")
-
+# ---------- Кнопки ----------
 
 async def ask(event, text, placeholder):
     """Просьба прислать текст или фото. Ответом на это сообщение бот увидит ответ и в группе."""
-    await bot.send_message(
+    message = await bot.send_message(
         REVIEW_CHAT, text, reply_to=event.message_id,
         buttons=Button.force_reply(selective=False, placeholder=placeholder),
     )
+    return message.id
 
 
 async def on_review_button(event):
-    if event.data == b"done":
+    if event.data == b"done":  # кнопки старых карточек
         await event.answer()
         return
 
     action, first_photo_id, photo_count, has_text = event.data.decode().split(":")
     first_photo_id, photo_count, has_text = int(first_photo_id), int(photo_count), has_text == "1"
-    pending.pop(event.sender_id, None)  # любое нажатие отменяет прежнее ожидание текста или фото
+    control_id = event.message_id
+
+    previous = pending.pop(event.sender_id, None)  # любое нажатие отменяет прежнее ожидание текста или фото
+    if previous:
+        await delete_quietly([previous[5]])
 
     if action == "no":
-        await event.edit(buttons=Button.inline("❌ Отклонено", b"done"))
+        await event.edit(buttons=disabled_button("❌ Отклонено"))
         await event.answer()
 
     elif action == "edit":
-        pending[event.sender_id] = ("text", event.message_id, first_photo_id, photo_count, has_text)
         await event.answer()
-        await ask(event, "Пришлите новый текст поста ответом на это сообщение — он сразу опубликуется.",
-                  "Новый текст поста")
+        prompt_id = await ask(event, "Пришлите новый текст поста ответом на это сообщение. "
+                                     "Он заменит текст в карточке, опубликовать можно будет после проверки.",
+                              "Новый текст поста")
+        pending[event.sender_id] = ("text", control_id, first_photo_id, photo_count, has_text, prompt_id)
 
     elif action == "photo":
-        pending[event.sender_id] = ("photo", event.message_id, first_photo_id, photo_count, has_text)
         await event.answer()
-        await ask(event, "Пришлите новое фото или альбом ответом на это сообщение.", "Новое фото")
+        prompt_id = await ask(event, "Пришлите новое фото или альбом ответом на это сообщение.", "Новое фото")
+        pending[event.sender_id] = ("photo", control_id, first_photo_id, photo_count, has_text, prompt_id)
 
     elif action == "nophoto":
         if not has_text:
             await event.answer("В посте нет текста: без фото публиковать нечего.", alert=True)
             return
-        await delete_photos(first_photo_id, photo_count)
-        await event.edit(buttons=review_buttons(0, 0, has_text))
-        await event.answer("Фото убрано")
+        await event.answer("Убираю фото…")
+        await resend_card(control_id, first_photo_id, photo_count, has_text, photos=[])
+
+    elif action == "unquote":
+        control = await event.get_message()
+        post, source_html = split_card_text(control.text, has_text)
+        post = EXPANDABLE_QUOTE.sub(r"\1", post)
+        await event.edit(card_text(post, source_html), buttons=review_buttons(first_photo_id, photo_count, has_text, post),
+                         link_preview=False)
+        await event.answer("Цитата развёрнута")
 
     else:  # ok
         await event.answer("Публикую…")
-        control_message = await event.get_message()
-        text = control_message.text.rpartition(SOURCE_MARKER)[0].strip() if has_text else ""
-        if await publish_or_report(first_photo_id, photo_count, text):
-            await event.edit(buttons=Button.inline("✅ Опубликовано", b"done"))
+        control = await event.get_message()
+        post, _ = split_card_text(control.text, has_text)
+        photos = await get_photos(control_id, first_photo_id, photo_count)
+        if photo_count and not photos:
+            await bot.send_message(REVIEW_CHAT, "⚠️ Не удалось опубликовать: фото поста удалены из чата проверки.")
+            return
+        if await publish_or_report(photos, post):
+            await event.edit(buttons=disabled_button("✅ Опубликовано"))
 
 
-async def replace_photos(sender_id, messages):
-    _, control_id, old_first_id, old_count, has_text = pending.pop(sender_id)
-    ids = sorted(m.id for m in messages)
-    if ids != photo_ids(ids[0], len(ids)):
-        # Публикация берёт фото подряд идущими id. Если между ними оказались чужие сообщения — пересылаем фото заново.
-        sent = await bot.send_file(REVIEW_CHAT, [m.media for m in messages])
-        ids = [m.id for m in (sent if isinstance(sent, list) else [sent])]
-    await delete_photos(old_first_id, old_count)
-    await bot.edit_message(REVIEW_CHAT, control_id, buttons=review_buttons(ids[0], len(ids), has_text))
-    await bot.send_message(REVIEW_CHAT, "🖼 Фото заменено. Нажмите «✅ Опубликовать» под постом.", reply_to=control_id)
-
+# ---------- Ответы на просьбы бота ----------
 
 async def on_review_chat_message(event):
     task = pending.get(event.sender_id)
     if task is None:
         return
-    action, control_id, first_photo_id, photo_count, _ = task
+    action, control_id, first_photo_id, photo_count, has_text, prompt_id = task
 
     if action == "text":
         if not event.text:
             return
         pending.pop(event.sender_id)
-        if await publish_or_report(first_photo_id, photo_count, event.text):
-            await bot.edit_message(REVIEW_CHAT, control_id, buttons=Button.inline("✅ Опубликовано с правками", b"done"))
-            await event.reply("Опубликовано.")
+        await resend_card(control_id, first_photo_id, photo_count, True, post_text=event.text)
+        await delete_quietly([prompt_id, event.message.id])
 
     elif action == "photo":
         if event.message.grouped_id:
@@ -180,6 +264,13 @@ async def on_review_chat_album(event):
         await event.messages[0].reply("В альбоме нет фото. Видео и файлы не поддерживаются.")
         return
     await replace_photos(sender_id, photos)
+
+
+async def replace_photos(sender_id, messages):
+    _, control_id, first_photo_id, photo_count, has_text, prompt_id = pending.pop(sender_id)
+    await resend_card(control_id, first_photo_id, photo_count, has_text, photos=[m.media for m in messages])
+    # Фото уже скопированы в новую карточку: убираем просьбу бота и присланные фото
+    await delete_quietly([prompt_id] + [m.id for m in messages])
 
 
 def register():
