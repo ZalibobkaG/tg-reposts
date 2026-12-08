@@ -9,17 +9,18 @@
 """
 import html
 import re
+import tempfile
 
 from telethon import Button, events, types
 from telethon.extensions import html as tg_html
 
-from .clients import bot
+from .clients import bot, user
 from .settings import REVIEW_CHAT, TARGET_CHANNEL, log
 
 # Строка с источником в карточке. При публикации всё, начиная с неё, отрезается.
 SOURCE_MARKER = "\n\n➖➖➖\n📡 Источник:"
 NO_TEXT = "(без текста)"
-CAPTION_LIMIT = 1024  # лимит подписи к фото в Telegram
+CAPTION_LIMIT = 1024  # лимит подписи к фото у бота; карточка на проверке отправляется ботом
 TEXT_LIMIT = 4096  # лимит текстового сообщения
 
 EXPANDABLE_QUOTE = re.compile(r"<blockquote expandable>(.*?)</blockquote>", re.DOTALL)
@@ -142,12 +143,14 @@ async def send_for_review(post_text, photo_paths, source_name, source_url):
 # ---------- Публикация ----------
 
 async def publish(photos, text):
+    """Публикует пост через ваш аккаунт: с Premium подпись к фото может быть до 4096 символов, у бота — 1024."""
     if not photos:
-        await bot.send_message(TARGET_CHANNEL, text)
+        await user.send_message(TARGET_CHANNEL, text)
         return
-    if visible_length(text) > CAPTION_LIMIT:
-        raise ValueError(f"caption too long: {visible_length(text)} > {CAPTION_LIMIT}")
-    await bot.send_file(TARGET_CHANNEL, photos if len(photos) > 1 else photos[0], caption=text)
+    # Фото лежат в чате бота, у аккаунта к ним доступа нет: бот скачивает их, аккаунт загружает заново
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        paths = [await bot.download_media(photo, file=tmp_dir) for photo in photos]
+        await user.send_file(TARGET_CHANNEL, paths if len(paths) > 1 else paths[0], caption=text)
 
 
 async def publish_or_report(photos, text):
@@ -158,7 +161,7 @@ async def publish_or_report(photos, text):
     except Exception as error:
         log.exception("Не удалось опубликовать пост")
         too_long = "caption" in str(error).lower()
-        hint = " Подпись к фото ограничена 1024 символами: сократите текст или уберите фото." if too_long else ""
+        hint = " Подпись к фото ограничена 4096 символами (с Premium): сократите текст или уберите фото." if too_long else ""
         await bot.send_message(REVIEW_CHAT, f"⚠️ Не удалось опубликовать: {html.escape(str(error))}.{hint}")
         return False
 
